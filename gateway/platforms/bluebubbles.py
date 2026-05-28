@@ -126,6 +126,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self.send_read_receipts = bool(extra.get("send_read_receipts", True))
         self.client: Optional[httpx.AsyncClient] = None
         self._runner = None
+        self._sites: List[Any] = []
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: Dict[str, str] = {}
@@ -153,6 +154,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _webhook_bind_hosts(self) -> List[str]:
+        host = str(self.webhook_host or DEFAULT_WEBHOOK_HOST)
+        if host in {DEFAULT_WEBHOOK_HOST, "localhost"}:
+            return [DEFAULT_WEBHOOK_HOST, "::1"]
+        if host == "0.0.0.0":
+            return ["0.0.0.0", "::"]
+        return [host]
 
     async def connect(self) -> bool:
         if not self.server_url or not self.password:
@@ -194,12 +203,36 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # aiohttp access logs write that request target to agent.log.
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self.webhook_host, self.webhook_port)
-        await site.start()
+        started_hosts: List[str] = []
+        for host in self._webhook_bind_hosts():
+            site = web.TCPSite(self._runner, host, self.webhook_port)
+            try:
+                await site.start()
+            except OSError as exc:
+                logger.warning(
+                    "[bluebubbles] webhook bind failed on http://%s:%s%s: %s",
+                    host,
+                    self.webhook_port,
+                    self.webhook_path,
+                    exc,
+                )
+                continue
+            self._sites.append(site)
+            started_hosts.append(host)
+        if not self._sites:
+            logger.error(
+                "[bluebubbles] failed to bind webhook listener on any host for port %s",
+                self.webhook_port,
+            )
+            await self._runner.cleanup()
+            self._runner = None
+            await self.client.aclose()
+            self.client = None
+            return False
         self._mark_connected()
         logger.info(
-            "[bluebubbles] webhook listening on http://%s:%s%s",
-            self.webhook_host,
+            "[bluebubbles] webhook listening on %s:%s%s",
+            ",".join(started_hosts),
             self.webhook_port,
             self.webhook_path,
         )
@@ -220,14 +253,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+            self._sites = []
         self._mark_disconnected()
 
     @property
     def _webhook_url(self) -> str:
         """Compute the external webhook URL for BlueBubbles registration."""
         host = self.webhook_host
-        if host in {"0.0.0.0", "127.0.0.1", "localhost", "::"}:
-            host = "localhost"
+        if host in {"0.0.0.0", "::"}:
+            host = DEFAULT_WEBHOOK_HOST
         return f"http://{host}:{self.webhook_port}{self.webhook_path}"
 
     @property
